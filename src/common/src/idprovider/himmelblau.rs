@@ -363,6 +363,36 @@ fn msal_error_to_user_message(e: &MsalError) -> String {
 // If the provider is offline, we need to backoff and wait a bit.
 const OFFLINE_NEXT_CHECK: Duration = Duration::from_secs(15);
 
+// When a cached PRT is reused for a Hello PIN login, the cloud Kerberos TGT it
+// carries was issued together with the PRT and is not renewed by the reuse. If
+// that TGT expires within this window, the PRT is exchanged for a new one that
+// carries a fresh TGT, so the credential cache is not rebuilt from an expired
+// ticket.
+const TGT_MIN_REMAINING_ON_REUSE: Duration = Duration::from_secs(2 * 60 * 60);
+
+fn cloud_tgt_is_fresh(remaining: Duration) -> bool {
+    remaining >= TGT_MIN_REMAINING_ON_REUSE
+}
+
+/// Reads the end time (seconds since the Unix epoch) from the serialized form
+/// of a `KerberosCredentials`.
+///
+/// TODO: Use a libkrimes end-time accessor when one is available.
+fn kerberos_credentials_end_secs(serialized: &serde_json::Value) -> Option<u64> {
+    serialized
+        .get("kdc_reply")?
+        .get("end_time")?
+        .get("secs_since_epoch")?
+        .as_u64()
+}
+
+/// Returns how long a ticket ending at `end_secs` remains valid at `now`
+/// (zero once it has expired).
+fn ticket_remaining_validity(end_secs: u64, now: SystemTime) -> Option<Duration> {
+    let now_secs = now.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+    Some(Duration::from_secs(end_secs.saturating_sub(now_secs)))
+}
+
 async fn probe_entra_authority(
     authority_url: &str,
     request_timeout: u64,
@@ -1061,7 +1091,7 @@ impl IdProvider for HimmelblauProvider {
                                 uuid: fake_uuid,
                                 gidnumber: uid,
                             }];
-                            return Ok(UserTokenState::LookupOnly(UserToken {
+                            return Ok(UserTokenState::Provisional(UserToken {
                                 name: account_id.clone(),
                                 spn: account_id.clone(),
                                 uuid: fake_uuid,
@@ -2266,6 +2296,7 @@ impl IdProvider for HimmelblauProvider {
                     None
                 };
 
+                let mut prt_renewed = false;
                 let cached_prt_token = if let Some(prt) = cached_prt {
                     let exchange_result = self
                         .client
@@ -2334,7 +2365,19 @@ impl IdProvider for HimmelblauProvider {
                     match exchange_result {
                         Ok(mut token) => {
                             debug!("Reusing cached PRT for Hello token validation");
-                            token.prt = Some(prt);
+                            // A reused PRT carries a TGT as old as the PRT. Renew the
+                            // PRT if that TGT is expiring; the new PRT is then cached
+                            // and persisted as a fresh one.
+                            match self
+                                .renew_prt_if_cloud_tgt_expiring(account_id, &prt, tpm, machine_key)
+                                .await
+                            {
+                                Some(new_prt) => {
+                                    token.prt = Some(new_prt);
+                                    prt_renewed = true;
+                                }
+                                None => token.prt = Some(prt),
+                            }
                             Some(token)
                         }
                         Err(e) if $hello_key_was_just_provisioned
@@ -2413,7 +2456,9 @@ impl IdProvider for HimmelblauProvider {
 
                 let mut prt_cache_update = PrtCacheUpdate::Fresh;
                 let token = if let Some(token) = cached_prt_token {
-                    prt_cache_update = PrtCacheUpdate::Reused;
+                    if !prt_renewed {
+                        prt_cache_update = PrtCacheUpdate::Reused;
+                    }
                     self.bad_pin_counter.reset_bad_pin_count(account_id).await;
                     token
                 } else if $keytype == KeyType::Hello {
@@ -2699,12 +2744,8 @@ impl IdProvider for HimmelblauProvider {
                         // The MutexGuard from .lock() above is dropped here
                         // (before the match), so we can re-lock inside the
                         // match arms without deadlocking.
-                        match prt_exchange_result {
-                                Ok(mut token) => {
-                                    token.prt = Some(prt);
-                                    self.bad_pin_counter.reset_bad_pin_count(account_id).await;
-                                    token
-                                }
+                        let mut token = match prt_exchange_result {
+                                Ok(token) => token,
                                 // If the network goes down during an online exchange auth, we can
                                 // downgrade to an offline auth and permit the authentication to proceed.
                                 Err(MsalError::RequestFailed(msg)) => {
@@ -2779,12 +2820,8 @@ impl IdProvider for HimmelblauProvider {
                                                 None,
                                                 None,
                                             ).await;
-                                            match retry_result {
-                                                Ok(mut token) => {
-                                                    token.prt = Some(prt);
-                                                    self.bad_pin_counter.reset_bad_pin_count(account_id).await;
-                                                    token
-                                                }
+                                        match retry_result {
+                                                Ok(token) => token,
                                                 Err(MsalError::AcquireTokenFailed(e)) if is_sign_in_frequency_expired(&e.error_codes) => {
                                                     keystore.delete_tagged_hsm_key(&hello_prt_tag).map_err(|err| {
                                                         error!("Failed to delete expired hello PRT: {:?}", err);
@@ -2793,7 +2830,7 @@ impl IdProvider for HimmelblauProvider {
                                                     self.refresh_cache.remove_prt(account_id).await;
                                                     self.bad_pin_counter.reset_bad_pin_count(account_id).await;
                                                     request_reauth!($cred.clone());
-                                                 }
+                                                }
                                                 Err(e) => {
                                                     error!("Failed to exchange PRT (retry): {:?}", e);
                                                     let err_msg = msal_error_to_user_message(&e);
@@ -2821,7 +2858,20 @@ impl IdProvider for HimmelblauProvider {
                                     self.bad_pin_counter.reset_bad_pin_count(account_id).await;
                                     request_reauth!($cred.clone());
                                 }
+                        };
+                        // Both exchanges have released the client lock before renewal.
+                        match self
+                            .renew_prt_if_cloud_tgt_expiring(account_id, &prt, tpm, machine_key)
+                            .await
+                        {
+                            Some(new_prt) => {
+                                token.prt = Some(new_prt);
+                                prt_cache_update = PrtCacheUpdate::Fresh;
                             }
+                            None => token.prt = Some(prt),
+                        }
+                        self.bad_pin_counter.reset_bad_pin_count(account_id).await;
+                        token
                     } else if let Some(RefreshCacheEntry::RefreshToken(refresh_token)) = refresh_cache_entry {
                         // We have a refresh token, exchange that for an access token
                         let (ip_versions, request_timeout) = {
@@ -4160,6 +4210,101 @@ impl IdProvider for HimmelblauProvider {
 }
 
 impl HimmelblauProvider {
+    /// Returns the remaining validity of the cloud Kerberos TGT embedded in
+    /// the sealed PRT, or None when the PRT carries no usable TGT or its end
+    /// time cannot be read.
+    async fn prt_cloud_tgt_remaining(
+        &self,
+        prt: &SealedData,
+        tpm: &mut tpm::provider::BoxedDynTpm,
+        machine_key: &tpm::structures::StorageKey,
+    ) -> Option<Duration> {
+        // Checking expiry requires unsealing the PRT and decrypting its TGT.
+        let creds = match self
+            .client
+            .lock()
+            .await
+            .fetch_cloud_tgt(prt, tpm, machine_key)
+        {
+            Ok(creds) => creds,
+            Err(e) => {
+                debug!(?e, "No usable cloud TGT in PRT");
+                return None;
+            }
+        };
+        let serialized = match serde_json::to_value(&*creds) {
+            Ok(serialized) => serialized,
+            Err(e) => {
+                warn!(?e, "Failed to serialize cloud TGT");
+                return None;
+            }
+        };
+        let Some(end_secs) = kerberos_credentials_end_secs(&serialized) else {
+            warn!("Could not read cloud TGT end time");
+            return None;
+        };
+        let remaining = ticket_remaining_validity(end_secs, SystemTime::now())?;
+        debug!(
+            remaining_secs = remaining.as_secs(),
+            "Cloud TGT validity in PRT"
+        );
+        Some(remaining)
+    }
+
+    /// If the cloud TGT carried by a reused PRT expires within
+    /// `TGT_MIN_REMAINING_ON_REUSE`, exchanges the PRT for a new one with a
+    /// TGT request. Returns the new PRT only when it carries a TGT with enough
+    /// validity left. Returns None when no renewal is needed or possible, in
+    /// which case the caller keeps the reused PRT.
+    async fn renew_prt_if_cloud_tgt_expiring(
+        &self,
+        account_id: &str,
+        prt: &SealedData,
+        tpm: &mut tpm::provider::BoxedDynTpm,
+        machine_key: &tpm::structures::StorageKey,
+    ) -> Option<SealedData> {
+        let remaining = self.prt_cloud_tgt_remaining(prt, tpm, machine_key).await?;
+        if cloud_tgt_is_fresh(remaining) {
+            return None;
+        }
+        let renewed = self
+            .client
+            .lock()
+            .await
+            .exchange_prt_for_prt(prt, tpm, machine_key, true)
+            .await;
+        match renewed {
+            Ok(new_prt) => match self
+                .prt_cloud_tgt_remaining(&new_prt, tpm, machine_key)
+                .await
+            {
+                Some(remaining) if cloud_tgt_is_fresh(remaining) => {
+                    info!(
+                        "Cloud TGT in cached PRT for {} was expiring; renewed PRT via PRT exchange",
+                        account_id
+                    );
+                    Some(new_prt)
+                }
+                remaining => {
+                    warn!(
+                        ?remaining,
+                        "PRT exchange for {} returned no fresh cloud TGT; keeping cached PRT",
+                        account_id
+                    );
+                    None
+                }
+            },
+            Err(e) => {
+                warn!(
+                    ?e,
+                    "PRT exchange to renew the cloud TGT for {} failed; keeping cached PRT",
+                    account_id
+                );
+                None
+            }
+        }
+    }
+
     #[instrument(level = "debug", skip_all)]
     async fn delayed_init(&self) -> Result<(), IdpError> {
         // The purpose of this function is to delay initialization as long as
@@ -5245,7 +5390,13 @@ impl HimmelblauProvider {
                         .enroll(&token, &attrs, &device_id, tpm, machine_key)
                         .await
                     {
-                        Ok((intune_key, intune_device_id)) => Ok((intune_key, intune_device_id)),
+                        Ok((_, intune_device_id)) if intune_device_id.contains(['\r', '\n']) => {
+                            error!(
+                                "Intune enrollment returned a device ID containing a line break."
+                            );
+                            Err(IdpError::BadRequest)
+                        }
+                        Ok(enrollment) => Ok(enrollment),
                         Err(e) => {
                             error!(?e, "Intune device enrollment failed.");
                             Err(IdpError::BadRequest)
@@ -5347,6 +5498,7 @@ mod tests {
         assert!(!super::is_sign_in_frequency_expired(&[70043, 135011]));
     }
 
+    use super::{cloud_tgt_is_fresh, kerberos_credentials_end_secs, ticket_remaining_validity};
     use super::{
         is_device_removed_error, is_mfa_required_for_enrollment, is_sspr_required,
         is_unavailable_mfa_method_error, mfa_flow_uses_push_hint, password_change_required,
@@ -5405,6 +5557,46 @@ mod tests {
 
     fn should_use_sspr_hello_fallback(e: &MsalError, is_remote_service: bool) -> bool {
         is_sspr_required(e) && !is_remote_service
+    }
+
+    #[test]
+    fn kerberos_credentials_end_secs_reads_serialized_end_time() -> Result<(), serde_json::Error> {
+        use std::time::{Duration, SystemTime};
+
+        let end = SystemTime::UNIX_EPOCH + Duration::from_secs(1_764_700_000);
+        let serialized = serde_json::json!({
+            "kdc_reply": { "end_time": serde_json::to_value(end)? }
+        });
+        assert_eq!(
+            kerberos_credentials_end_secs(&serialized),
+            Some(1_764_700_000)
+        );
+        assert_eq!(
+            kerberos_credentials_end_secs(&serde_json::json!({ "kdc_reply": {} })),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cloud_tgt_is_fresh_at_two_hours() {
+        use std::time::Duration;
+
+        assert!(!cloud_tgt_is_fresh(Duration::ZERO));
+        assert!(!cloud_tgt_is_fresh(Duration::from_secs(2 * 60 * 60 - 1)));
+        assert!(cloud_tgt_is_fresh(Duration::from_secs(2 * 60 * 60)));
+    }
+
+    #[test]
+    fn ticket_remaining_validity_is_zero_once_expired() {
+        use std::time::{Duration, SystemTime};
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        assert_eq!(
+            ticket_remaining_validity(4_600, now),
+            Some(Duration::from_secs(3_600))
+        );
+        assert_eq!(ticket_remaining_validity(500, now), Some(Duration::ZERO));
     }
 
     #[test]
